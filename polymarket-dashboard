@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""Polymarket Dashboard — top events and outcomes at a glance."""
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime
+
+# ── ANSI helpers ─────────────────────────────────────────────────────────────
+
+BOLD = "\033[1m"
+DIM = "\033[2m"
+RED = "\033[31m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+CYAN = "\033[36m"
+WHITE = "\033[37m"
+RESET = "\033[0m"
+
+UP_ARROW = "▲"
+DOWN_ARROW = "▼"
+
+NUM_EVENTS = 10
+
+# ── Layout profiles ──────────────────────────────────────────────────────────
+# Each profile defines how many outcome columns to show, whether deltas are
+# visible, and the column widths.  render_dashboard() picks one based on the
+# current terminal width.
+
+LAYOUT_WIDE = {         # ≥ 160 cols (used when --full)
+    "outcomes": 5,
+    "show_delta": True,
+    "w_event": 30,
+    "w_name": 15,
+}
+LAYOUT_STANDARD = {     # ≥ 100 cols
+    "outcomes": 3,
+    "show_delta": True,
+    "w_event": 30,
+    "w_name": 15,
+}
+LAYOUT_COMPACT = {      # < 100 cols
+    "outcomes": 3,
+    "show_delta": False,
+    "w_event": 24,
+    "w_name": 12,
+}
+
+# Fixed column widths shared across layouts
+W_NUM = 2
+W_TOTAL = 8
+W_24H = 8
+W_PRICE = 4
+W_DELTA = 6
+
+
+def colored(text, *codes):
+    return "".join(codes) + text + RESET
+
+
+def visible_len(s):
+    """Length of string excluding ANSI escape sequences."""
+    return len(re.sub(r"\033\[[0-9;]*m", "", s))
+
+
+def pad(s, width, align="left"):
+    """Pad a string that may contain ANSI codes to a visible width."""
+    vlen = visible_len(s)
+    diff = max(0, width - vlen)
+    if align == "right":
+        return " " * diff + s
+    return s + " " * diff
+
+
+def truncate(s, width):
+    """Truncate a string to width, adding ellipsis if needed."""
+    if len(s) <= width:
+        return s
+    return s[: width - 1] + "\u2026"
+
+
+# ── Data fetching ────────────────────────────────────────────────────────────
+
+
+def fetch_events():
+    """Fetch events from the polymarket CLI."""
+    cmd = [
+        "polymarket", "-o", "json", "events", "list",
+        "--limit", "100", "--active", "true", "--closed", "false",
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        print("Error: 'polymarket' CLI not found. Install it first.", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.TimeoutExpired:
+        print("Error: polymarket CLI timed out.", file=sys.stderr)
+        sys.exit(1)
+
+    if result.returncode != 0:
+        print(f"Error: polymarket CLI failed:\n{result.stderr}", file=sys.stderr)
+        sys.exit(1)
+
+    return json.loads(result.stdout)
+
+
+# ── Formatting helpers ───────────────────────────────────────────────────────
+
+
+def fmt_volume(v):
+    """Format volume as compact dollar string: $707.6M, $8.8M, $907.4K."""
+    n = float(v or 0)
+    if n >= 1_000_000_000:
+        return f"${n / 1_000_000_000:.1f}B"
+    if n >= 1_000_000:
+        return f"${n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"${n / 1_000:.1f}K"
+    if n >= 1:
+        return f"${n:.0f}"
+    return "$0"
+
+
+def fmt_price(p):
+    """Format decimal probability as cents: 0.27 → '27¢', 0.005 → '<1¢'."""
+    cents = round(float(p) * 100)
+    if cents < 1 and float(p) > 0:
+        return "<1¢"
+    return f"{cents}¢"
+
+
+def fmt_delta(d):
+    """Format 24h price change with colored arrow."""
+    if d is None:
+        return colored("—", DIM)
+    change = float(d) * 100  # convert to cents
+    if abs(change) < 0.05:
+        return colored("—", DIM)
+    if change > 0:
+        arrow = colored(UP_ARROW, GREEN)
+        sign = "+"
+        num_color = GREEN
+    else:
+        arrow = colored(DOWN_ARROW, RED)
+        sign = ""
+        num_color = RED
+    if abs(change) >= 1 and change == int(change):
+        text = f"{sign}{int(change)}"
+    else:
+        text = f"{sign}{change:.1f}"
+    return arrow + colored(text, num_color)
+
+
+def get_yes_price(market):
+    """Extract the 'Yes' price from a market's outcomePrices."""
+    prices = market.get("outcomePrices")
+    if not prices:
+        return 0.0
+    if isinstance(prices, str):
+        prices = json.loads(prices)
+    try:
+        return float(prices[0])
+    except (IndexError, ValueError, TypeError):
+        return 0.0
+
+
+def get_outcome_name(market):
+    """Get a short display name for the market outcome."""
+    name = market.get("groupItemTitle") or market.get("question", "")
+    for suffix in [" (Yes/No)", " - Yes/No"]:
+        name = name.replace(suffix, "")
+    return name
+
+
+# ── Layout selection ─────────────────────────────────────────────────────────
+
+
+def pick_layout(term_width, max_outcomes=3):
+    """Choose a layout profile based on terminal width and requested outcomes."""
+    if max_outcomes >= 5 and term_width >= 160:
+        return LAYOUT_WIDE
+    if term_width >= 100:
+        return LAYOUT_STANDARD
+    return LAYOUT_COMPACT
+
+
+# ── Table rendering ──────────────────────────────────────────────────────────
+
+
+def render_dashboard(events, max_outcomes=3):
+    """Render the full dashboard table."""
+    term_width = shutil.get_terminal_size((200, 40)).columns
+    layout = pick_layout(term_width, max_outcomes)
+
+    num_outcomes = layout["outcomes"]
+    show_delta = layout["show_delta"]
+    w_event = layout["w_event"]
+    w_name = layout["w_name"]
+
+    events = sorted(
+        events,
+        key=lambda e: float(e.get("volume", 0) or 0),
+        reverse=True,
+    )[:NUM_EVENTS]
+
+    now = datetime.now()
+    header_time = now.strftime("%b %d %H:%M")
+
+    # ── Title ────────────────────────────────────────────────────────────
+    print()
+    print(
+        f"  {colored('POLYMARKET', BOLD, CYAN)}"
+        f"  {colored(header_time, DIM)}"
+    )
+    print()
+
+    # ── Column headers ───────────────────────────────────────────────────
+    hdr = f"  {'':>{W_NUM}}   "
+    hdr += pad(colored("Event", DIM), w_event)
+    hdr += "  "
+    hdr += pad(colored("Total", DIM), W_TOTAL, "right")
+    hdr += "  "
+    hdr += pad(colored("24h", DIM), W_24H, "right")
+
+    for i in range(1, num_outcomes + 1):
+        hdr += "  "
+        hdr += pad(colored(f"#{i}", DIM, BOLD), w_name)
+        hdr += " "
+        hdr += pad(colored("Pr¢", DIM), W_PRICE, "right")
+        if show_delta:
+            hdr += " "
+            hdr += pad(colored("Δ24h", DIM), W_DELTA)
+
+    print(hdr)
+    print()
+
+    # ── Event rows ───────────────────────────────────────────────────────
+    for idx, event in enumerate(events, 1):
+        title = truncate(event.get("title", ""), w_event)
+        total_vol = fmt_volume(event.get("volume"))
+        vol_24h = fmt_volume(event.get("volume24hr"))
+
+        markets = event.get("markets", [])
+        top_markets = sorted(markets, key=get_yes_price, reverse=True)[:num_outcomes]
+
+        # Build row
+        num_str = pad(colored(str(idx), BOLD), W_NUM, "right")
+        row = f"  {num_str} {colored('|', DIM)} "
+        row += pad(colored(title, BOLD, WHITE), w_event)
+        row += "  "
+        row += pad(colored(total_vol, DIM), W_TOTAL, "right")
+        row += "  "
+        row += pad(colored(vol_24h, YELLOW), W_24H, "right")
+
+        for j in range(num_outcomes):
+            row += "  "
+            if j < len(top_markets):
+                m = top_markets[j]
+                name = truncate(get_outcome_name(m), w_name)
+                price = fmt_price(get_yes_price(m))
+                delta_str = fmt_delta(m.get("oneDayPriceChange"))
+
+                row += pad(name, w_name)
+                row += " "
+                row += pad(price, W_PRICE, "right")
+                if show_delta:
+                    row += " "
+                    row += pad(delta_str, W_DELTA)
+            else:
+                empty_w = w_name + 1 + W_PRICE
+                if show_delta:
+                    empty_w += 1 + W_DELTA
+                row += " " * empty_w
+
+        print(row)
+
+    # ── Footer ───────────────────────────────────────────────────────────
+    print()
+    footer = f"  Deltas: {UP_ARROW} up {DOWN_ARROW} down (+0.1¢)   Prices = probability in cents"
+    if not show_delta:
+        footer = f"  Prices = probability in cents"
+    print(colored(footer, DIM))
+    print()
+
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Polymarket dashboard — top events and outcomes at a glance.",
+    )
+    parser.add_argument(
+        "--full", action="store_true",
+        help="show 5 outcomes per event instead of 3 (requires wide terminal)",
+    )
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    events = fetch_events()
+    render_dashboard(events, max_outcomes=5 if args.full else 3)
+
+
+if __name__ == "__main__":
+    main()
